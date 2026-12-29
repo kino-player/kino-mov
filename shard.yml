@@ -1,0 +1,12 @@
+name: kino-mov
+version: 0.1.0
+description: Pure-Crystal QuickTime (.mov) container demuxer and muxer
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+dependencies:
+  kino-mp4:
+    github: kino-cr/kino-mp4
+    branch: main
