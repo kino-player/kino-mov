@@ -1,6 +1,79 @@
 require "kino-mp4"
 
 module Kino::MOV
+  # Video codecs supported by `Kino::MOV::Writer`.
+  enum VideoCodec
+    # H.264 / AVC (`avc1` with `avcC`)
+    H264
+    # H.265 / HEVC (`hvc1` with `hvcC`)
+    HEVC
+    # Apple ProRes 422 Proxy (`apco`)
+    ProResProxy
+    # Apple ProRes 422 LT (`apcs`)
+    ProResLT
+    # Apple ProRes 422 (`apcn`)
+    ProRes422
+    # Apple ProRes 422 HQ (`apch`)
+    ProRes422HQ
+    # Apple ProRes 4444 (`ap4h`)
+    ProRes4444
+    # Apple ProRes 4444 XQ (`ap4x`)
+    ProRes4444XQ
+
+    def fourcc : String
+      case self
+      when H264         then "avc1"
+      when HEVC         then "hvc1"
+      when ProResProxy  then "apco"
+      when ProResLT     then "apcs"
+      when ProRes422    then "apcn"
+      when ProRes422HQ  then "apch"
+      when ProRes4444   then "ap4h"
+      when ProRes4444XQ then "ap4x"
+      else                   raise Error.new("Unsupported video codec: #{self}")
+      end
+    end
+
+    def prores? : Bool
+      case self
+      when ProResProxy, ProResLT, ProRes422, ProRes422HQ, ProRes4444, ProRes4444XQ
+        true
+      else
+        false
+      end
+    end
+
+    def depth : UInt16
+      (self == ProRes4444 || self == ProRes4444XQ) ? 0x0020_u16 : 0x0018_u16
+    end
+
+    def compressor_name : String
+      case self
+      when ProResProxy  then "Apple ProRes 422 Proxy"
+      when ProResLT     then "Apple ProRes 422 LT"
+      when ProRes422    then "Apple ProRes 422"
+      when ProRes422HQ  then "Apple ProRes 422 HQ"
+      when ProRes4444   then "Apple ProRes 4444"
+      when ProRes4444XQ then "Apple ProRes 4444 XQ"
+      else                   ""
+      end
+    end
+
+    def self.from_fourcc?(fourcc : String) : self?
+      case fourcc
+      when "avc1" then H264
+      when "hvc1" then HEVC
+      when "apco" then ProResProxy
+      when "apcs" then ProResLT
+      when "apcn" then ProRes422
+      when "apch" then ProRes422HQ
+      when "ap4h" then ProRes4444
+      when "ap4x" then ProRes4444XQ
+      else             nil
+      end
+    end
+  end
+
   # Audio codecs supported by `Kino::MOV::Writer`.
   enum AudioCodec
     # MPEG-4 AAC (`mp4a` with `esds` AudioSpecificConfig)
@@ -34,19 +107,61 @@ module Kino::MOV
     end
   end
 
-  # Configuration for an H.264/AVC (`avc1`) video track in QuickTime `.mov`.
+  # Configuration for a video track in QuickTime `.mov` (H.264, HEVC, or Apple ProRes).
   struct VideoTrackConfig
+    getter codec : VideoCodec
     getter width : Int32
     getter height : Int32
     getter timescale : UInt32
     getter sps : Bytes
     getter pps : Bytes
+    getter codec_config : Bytes
 
+    # Backwards-compatible H.264/AVC (`avc1`) constructor taking raw SPS and PPS NAL units.
     def initialize(@width : Int32, @height : Int32, @timescale : UInt32, @sps : Bytes, @pps : Bytes)
       raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
       raise ArgumentError.new("Video timescale must be positive") unless @timescale > 0
       raise ArgumentError.new("H.264 SPS must be at least 4 bytes") if @sps.size < 4
       raise ArgumentError.new("H.264 PPS cannot be empty") if @pps.empty?
+      @codec = VideoCodec::H264
+      @codec_config = Bytes.empty
+    end
+
+    # Multi-codec video track constructor:
+    # - `VideoCodec::H264`: raw `avcC` payload (at least 7 bytes)
+    # - `VideoCodec::HEVC`: raw `hvcC` `HEVCDecoderConfigurationRecord` (at least 23 bytes)
+    # - Apple ProRes (`ProResProxy`, `ProResLT`, `ProRes422`, `ProRes422HQ`,
+    #   `ProRes4444`, `ProRes4444XQ`): no `codec_config` required
+    def initialize(
+      @codec : VideoCodec,
+      @width : Int32,
+      @height : Int32,
+      @timescale : UInt32,
+      @codec_config : Bytes = Bytes.empty,
+    )
+      raise ArgumentError.new("Video dimensions must be positive") unless @width > 0 && @height > 0
+      raise ArgumentError.new("Video timescale must be positive") unless @timescale > 0
+      if @codec == VideoCodec::H264 && @codec_config.size < 7
+        raise ArgumentError.new("H.264 avcC config must be at least 7 bytes")
+      end
+      if @codec == VideoCodec::HEVC && @codec_config.size < 23
+        raise ArgumentError.new("HEVC hvcC config must be at least 23 bytes")
+      end
+      @sps = Bytes.empty
+      @pps = Bytes.empty
+    end
+
+    def self.h264(width : Int32, height : Int32, timescale : UInt32, sps : Bytes, pps : Bytes) : self
+      new(width, height, timescale, sps, pps)
+    end
+
+    def self.hevc(width : Int32, height : Int32, timescale : UInt32, hvcc : Bytes) : self
+      new(VideoCodec::HEVC, width, height, timescale, hvcc)
+    end
+
+    def self.prores(codec : VideoCodec, width : Int32, height : Int32, timescale : UInt32) : self
+      raise ArgumentError.new("Expected a ProRes video codec, got #{codec}") unless codec.prores?
+      new(codec, width, height, timescale)
     end
   end
 
@@ -106,10 +221,11 @@ module Kino::MOV
   end
 
   # Pure-Crystal QuickTime (`.mov`) muxer producing valid `ftyp` (`qt  `),
-  # `wide` + `mdat`, and `moov` files with video (`avc1`), audio (AAC, ALAC,
+  # `wide` + `mdat`, and `moov` files with video (H.264 `avc1`, HEVC `hvc1`,
+  # Apple ProRes `apco`/`apcs`/`apcn`/`apch`/`ap4h`/`ap4x`), audio (AAC, ALAC,
   # PCM `sowt`/`twos`/`fl32`), and subtitle (`tx3g`) tracks.
   class Writer
-    private record SampleEntry, offset : UInt64, size : UInt32, duration : UInt32, keyframe : Bool
+    private record SampleEntry, offset : UInt64, size : UInt32, duration : UInt32, keyframe : Bool, cts_offset : Int32 = 0
     private record PcmChunk, offset : UInt64, frame_count : UInt32
 
     getter path : String?
@@ -165,25 +281,26 @@ module Kino::MOV
       @mdat_io = IO::Memory.new
     end
 
-    # Writes one raw H.264 NAL unit (no Annex-B start code), prepending the
-    # 4-byte big-endian AVCC length prefix.
-    def write_video_nal(nal : Bytes, duration : UInt32, *, keyframe : Bool) : Nil
+    # Writes one raw H.264/HEVC NAL unit (no Annex-B start code), prepending the
+    # 4-byte big-endian length prefix.
+    def write_video_nal(nal : Bytes, duration : UInt32, *, keyframe : Bool, cts_offset : Int32 = 0) : Nil
       raise ArgumentError.new("Video NAL unit cannot be empty") if nal.empty?
       avcc = Bytes.new(4 + nal.size)
       IO::ByteFormat::BigEndian.encode(nal.size.to_u32, avcc[0, 4])
       avcc[4, nal.size].copy_from(nal)
-      write_video_sample(avcc, duration, keyframe: keyframe)
+      write_video_sample(avcc, duration, keyframe: keyframe, cts_offset: cts_offset)
     end
 
-    # Writes one AVCC-formatted H.264 access unit.
-    def write_video_sample(avcc_payload : Bytes, duration : UInt32, *, keyframe : Bool) : Nil
+    # Writes one encoded video sample (AVCC/HVCC length-prefixed access unit or
+    # Apple ProRes frame).
+    def write_video_sample(avcc_payload : Bytes, duration : UInt32, *, keyframe : Bool = true, cts_offset : Int32 = 0) : Nil
       ensure_open!
       raise Error.new("Video track configuration must be set before writing video samples") unless @video_config
       raise ArgumentError.new("Video sample cannot be empty") if avcc_payload.empty?
       raise ArgumentError.new("Sample duration must be positive") unless duration > 0
 
       offset = append_mdat(avcc_payload)
-      @video_entries << SampleEntry.new(offset, avcc_payload.size.to_u32, duration, keyframe)
+      @video_entries << SampleEntry.new(offset, avcc_payload.size.to_u32, duration, keyframe, cts_offset)
       @video_samples += 1
     end
 
@@ -427,7 +544,8 @@ module Kino::MOV
             minf.write(box("stbl") do |stbl|
               stbl.write(build_video_stsd(vc))
               stbl.write(build_stts(@video_entries))
-              stbl.write(build_stss(@video_entries))
+              stbl.write(build_ctts(@video_entries)) if @video_entries.any? { |entry| entry.cts_offset != 0 }
+              stbl.write(build_stss(@video_entries)) unless vc.codec.prores?
               stbl.write(build_stsc_single(@video_entries.empty?))
               stbl.write(build_stsz(@video_entries))
               stbl.write(build_chunk_offsets(@video_entries.map(&.offset), mdat_data_offset, use_co64: use_co64))
@@ -577,22 +695,49 @@ module Kino::MOV
     private def build_video_stsd(vc : VideoTrackConfig) : Bytes
       full_box("stsd", 0_u8, 0_u32) do |io|
         write_u32(io, 1_u32)
-        io.write(box("avc1") do |avc1|
-          write_zeros(avc1, 6)
-          write_u16(avc1, 1_u16)
-          write_zeros(avc1, 16)
-          write_u16(avc1, vc.width.to_u16)
-          write_u16(avc1, vc.height.to_u16)
-          write_u32(avc1, 0x00480000_u32)
-          write_u32(avc1, 0x00480000_u32)
-          write_u32(avc1, 0_u32)
-          write_u16(avc1, 1_u16)
-          write_zeros(avc1, 32)
-          write_u16(avc1, 0x0018_u16)
-          write_u16(avc1, 0xFFFF_u16)
-          avc1.write(build_avcc(vc.sps, vc.pps))
+        io.write(box(vc.codec.fourcc) do |entry|
+          write_zeros(entry, 6)
+          write_u16(entry, 1_u16)
+          if vc.codec.prores?
+            write_u16(entry, 0_u16) # version
+            write_u16(entry, 0_u16) # revision_level
+            entry << "appl"
+            write_u32(entry, 0_u32)          # temporal_quality
+            write_u32(entry, 0x00000200_u32) # spatial_quality (normal)
+          else
+            write_zeros(entry, 16)
+          end
+          write_u16(entry, vc.width.to_u16)
+          write_u16(entry, vc.height.to_u16)
+          write_u32(entry, 0x00480000_u32)
+          write_u32(entry, 0x00480000_u32)
+          write_u32(entry, 0_u32)
+          write_u16(entry, 1_u16)
+          write_compressor_name(entry, vc.codec.compressor_name)
+          write_u16(entry, vc.codec.depth)
+          write_u16(entry, 0xFFFF_u16)
+          case vc.codec
+          when VideoCodec::H264
+            entry.write(vc.codec_config.empty? ? build_avcc(vc.sps, vc.pps) : box("avcC", &.write(vc.codec_config)))
+          when VideoCodec::HEVC
+            entry.write(box("hvcC", &.write(vc.codec_config)))
+          else
+            # ProRes codecs carry frame parameters inline; no extra config atom needed.
+          end
         end)
       end
+    end
+
+    private def write_compressor_name(io : IO, name : String) : Nil
+      if name.empty?
+        write_zeros(io, 32)
+        return
+      end
+      bytes = name.to_slice
+      len = {bytes.size, 31}.min
+      io.write_byte(len.to_u8)
+      io.write(bytes[0, len])
+      write_zeros(io, 31 - len)
     end
 
     private def build_avcc(sps : Bytes, pps : Bytes) : Bytes
@@ -770,6 +915,24 @@ module Kino::MOV
         write_u32(io, 1_u32)
         write_u32(io, total_frames.to_u32)
         write_u32(io, 1_u32)
+      end
+    end
+
+    private def build_ctts(entries : Array(SampleEntry)) : Bytes
+      runs = [] of Tuple(UInt32, Int32)
+      entries.each do |entry|
+        if !runs.empty? && runs.last[1] == entry.cts_offset
+          runs[-1] = {runs.last[0] + 1_u32, entry.cts_offset}
+        else
+          runs << {1_u32, entry.cts_offset}
+        end
+      end
+      full_box("ctts", 1_u8, 0_u32) do |io|
+        write_u32(io, runs.size.to_u32)
+        runs.each do |(count, offset)|
+          write_u32(io, count)
+          io.write_bytes(offset, IO::ByteFormat::BigEndian)
+        end
       end
     end
 

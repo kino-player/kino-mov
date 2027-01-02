@@ -484,5 +484,133 @@ describe Kino::MOV do
         run_ffprobe!(alac_out).should contain("codec_name=alac")
       end
     end
+
+    it "writes valid QuickTime MOV with all Apple ProRes profiles (apco/apcs/apcn/apch/ap4h/ap4x), verified by Reader, ffprobe, and ffmpeg" do
+      with_temp_dir do |dir|
+        prores_cases = [
+          {Kino::MOV::VideoCodec::ProResProxy, "apco", "0", "yuv422p10le"},
+          {Kino::MOV::VideoCodec::ProResLT, "apcs", "1", "yuv422p10le"},
+          {Kino::MOV::VideoCodec::ProRes422, "apcn", "2", "yuv422p10le"},
+          {Kino::MOV::VideoCodec::ProRes422HQ, "apch", "3", "yuv422p10le"},
+          {Kino::MOV::VideoCodec::ProRes4444, "ap4h", "4", "yuva444p10le"},
+          {Kino::MOV::VideoCodec::ProRes4444XQ, "ap4x", "5", "yuva444p10le"},
+        ]
+
+        prores_cases.each do |codec, fourcc, profile_num, pix_fmt|
+          src_path = File.join(dir, "src_#{fourcc}.mov")
+          out_path = File.join(dir, "out_#{fourcc}.mov")
+          run_ffmpeg!([
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.3",
+            "-c:v", "prores_ks", "-profile:v", profile_num, "-pix_fmt", pix_fmt,
+            src_path,
+          ])
+
+          v_ts = 10_240_u32
+          samples = [] of Kino::MP4::Sample
+          Kino::MOV::Reader.open(src_path) do |reader|
+            vt = reader.first_video_track || fail("expected #{fourcc} source track")
+            vt.codec.should eq(fourcc)
+            v_ts = vt.timescale
+            reader.each_sample(vt.id) { |sample| samples << sample }
+          end
+
+          v_cfg = Kino::MOV::VideoTrackConfig.prores(codec, 64, 48, v_ts)
+          writer = Kino::MOV::Writer.new(out_path, video_config: v_cfg)
+          samples.each { |sample| writer.write_video_sample(sample.data, sample.duration) }
+          writer.finish
+
+          Kino::MOV::Reader.open(out_path) do |reader|
+            reader.major_brand.should eq("qt  ")
+            vt = reader.first_video_track || fail("expected #{fourcc} output track")
+            vt.codec.should eq(fourcc)
+            vt.width.should eq(64)
+            vt.height.should eq(48)
+            vt.sample_count.should eq(samples.size)
+
+            roundtrip = [] of Bytes
+            reader.each_sample(vt.id) do |sample|
+              sample.keyframe?.should be_true
+              roundtrip << sample.data
+            end
+            roundtrip.should eq(samples.map(&.data))
+          end
+
+          File.open(out_path, "rb") do |file|
+            mp4_reader = Kino::MP4::Reader.new(file)
+            mp4_reader.first_video_track.try(&.codec).should eq(fourcc)
+          end
+
+          probe = run_ffprobe!(out_path)
+          probe.should contain("major_brand=qt  ")
+          probe.should contain("codec_name=prores")
+          probe.should contain("codec_tag_string=#{fourcc}")
+          run_ffmpeg!(["-v", "error", "-i", out_path, "-f", "null", "-"])
+        end
+      end
+    end
+
+    it "writes valid QuickTime MOV with HEVC (hvc1/hvcC) + PCM sowt audio, verified by Reader, ffprobe, and ffmpeg" do
+      with_temp_dir do |dir|
+        src_path = File.join(dir, "src_hevc.mov")
+        out_path = File.join(dir, "out_hevc.mov")
+        run_ffmpeg!([
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=0.4",
+          "-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
+          src_path,
+        ])
+
+        hvcc = Bytes.empty
+        v_ts = 10_240_u32
+        samples = [] of Kino::MP4::Sample
+        Kino::MOV::Reader.open(src_path) do |reader|
+          vt = reader.first_video_track || fail("expected HEVC source track")
+          vt.codec.should eq("hvc1")
+          hvcc = vt.codec_config
+          v_ts = vt.timescale
+          reader.each_sample(vt.id) { |sample| samples << sample }
+        end
+
+        v_cfg = Kino::MOV::VideoTrackConfig.hevc(64, 48, v_ts, hvcc)
+        a_cfg = Kino::MOV::AudioTrackConfig.new(Kino::MOV::AudioCodec::SOWT, 48_000, 2)
+        writer = Kino::MOV::Writer.new(out_path, video_config: v_cfg, audio_config: a_cfg)
+        samples.each do |sample|
+          writer.write_video_sample(sample.data, sample.duration, keyframe: sample.keyframe?, cts_offset: sample.cts_offset.to_i32)
+        end
+        writer.write_audio_sample(Bytes.new(19_200 * 4, 0_u8))
+        writer.finish
+
+        Kino::MOV::Reader.open(out_path) do |reader|
+          reader.major_brand.should eq("qt  ")
+          vt = reader.first_video_track || fail("expected HEVC output track")
+          at = reader.first_audio_track || fail("expected sowt output track")
+          vt.codec.should eq("hvc1")
+          vt.width.should eq(64)
+          vt.height.should eq(48)
+          vt.codec_config.should eq(hvcc)
+          vt.sample_count.should eq(samples.size)
+          at.codec.should eq("sowt")
+
+          roundtrip = [] of Bytes
+          reader.each_sample(vt.id) { |sample| roundtrip << sample.data }
+          roundtrip.should eq(samples.map(&.data))
+        end
+
+        File.open(out_path, "rb") do |file|
+          mp4_reader = Kino::MP4::Reader.new(file)
+          vt = mp4_reader.first_video_track || fail("expected HEVC track in MP4::Reader")
+          vt.codec.should eq("hvc1")
+          vt.codec_config.should eq(hvcc)
+        end
+
+        probe = run_ffprobe!(out_path)
+        probe.should contain("major_brand=qt  ")
+        probe.should contain("codec_name=hevc")
+        probe.should contain("codec_tag_string=hvc1")
+        probe.should contain("codec_name=pcm_s16le")
+        run_ffmpeg!(["-v", "error", "-i", out_path, "-f", "null", "-"])
+      end
+    end
   end
 end
