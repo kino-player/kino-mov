@@ -8,5 +8,5 @@ authors:
 
 dependencies:
   kino-mp4:
-    github: kino-cr/kino-mp4
+    github: kino-player/kino-mp4
     branch: main
