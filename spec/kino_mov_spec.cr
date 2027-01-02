@@ -612,5 +612,46 @@ describe Kino::MOV do
         run_ffmpeg!(["-v", "error", "-i", out_path, "-f", "null", "-"])
       end
     end
+
+    it "supports block-scoped .open with auto-finish, idempotent manual finish, and close on exception" do
+      a_cfg = Kino::MOV::AudioTrackConfig.new(Kino::MOV::AudioCodec::SOWT, 48_000, 2)
+      pcm = Bytes.new(480 * 4, 0_u8)
+
+      io = IO::Memory.new
+      captured : Kino::MOV::Writer? = nil
+      result = Kino::MOV::Writer.open(io, audio_config: a_cfg) do |writer|
+        captured = writer
+        writer.write_audio_sample(pcm)
+        :mov_ok
+      end
+      result.should eq(:mov_ok)
+      captured.not_nil!.finished?.should be_true
+      captured.not_nil!.closed?.should be_true
+      Kino::MOV.detect?(io.to_slice).should be_true
+
+      io2 = IO::Memory.new
+      size_after_manual = 0
+      Kino::MOV::Writer.open(io2, audio_config: a_cfg) do |writer|
+        writer.write_audio_sample(pcm)
+        writer.finish
+        size_after_manual = io2.size
+      end
+      io2.size.should eq(size_after_manual)
+
+      with_temp_dir do |dir|
+        path = File.join(dir, "aborted.mov")
+        aborted : Kino::MOV::Writer? = nil
+        expect_raises(Exception, "mov boom") do
+          Kino::MOV::Writer.open(path, audio_config: a_cfg) do |writer|
+            aborted = writer
+            writer.write_audio_sample(pcm)
+            raise "mov boom"
+          end
+        end
+        aborted.not_nil!.finished?.should be_false
+        aborted.not_nil!.closed?.should be_true
+        Dir.children(dir).should be_empty
+      end
+    end
   end
 end

@@ -249,6 +249,20 @@ module Kino::MOV
     @pcm_total_frames = 0_u64
     @subtitle_entries = [] of SampleEntry
 
+    # Opens a `Kino::MOV::Writer`, yields it to the block, finishes it on normal
+    # completion, and always closes it when the block exits. Returns the
+    # block's value.
+    def self.open(*args, **kwargs, &)
+      writer = new(*args, **kwargs)
+      begin
+        result = yield writer
+        writer.finish unless writer.finished? || writer.closed?
+        result
+      ensure
+        writer.close
+      end
+    end
+
     # Creates a QuickTime `.mov` writer targeting a file at *path*.
     def initialize(
       path : String,
